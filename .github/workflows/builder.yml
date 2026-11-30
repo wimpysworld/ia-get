@@ -233,3 +233,14 @@ jobs:
           fi
           git tag --force latest HEAD
           git push --force origin refs/tags/latest
+
+  publish-aur:
+    name: Publish AUR 🏔️
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-')
+    permissions: {}
+    uses: ./.github/workflows/publish-aur.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      AUR_KEY: ${{ secrets.AUR_KEY }}
