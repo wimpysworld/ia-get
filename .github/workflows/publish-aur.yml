@@ -1,0 +1,216 @@
+name: Publish AUR 🏔️
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Published stable release tag to publish (for example v0.3.0)
+        required: true
+        type: string
+      pkgrel:
+        description: Arch package release number
+        required: false
+        type: string
+        default: "1"
+    secrets:
+      AUR_KEY:
+        description: SSH private key authorised to push to the AUR package repository
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag to publish (for example v0.3.0)
+        required: true
+        type: string
+      pkgrel:
+        description: Arch package release number
+        required: false
+        type: string
+        default: "1"
+
+permissions: {}
+
+concurrency:
+  group: publish-aur
+  cancel-in-progress: false
+
+jobs:
+  publish-aur:
+    name: Publish AUR 🏔️
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Generate PKGBUILD and .SRCINFO 📦
+        id: pkgbuild
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          PKGREL: ${{ inputs.pkgrel || '1' }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${RELEASE_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR! tag must be a stable semantic version tag such as v0.3.0 (got '${RELEASE_TAG}')." >&2
+            exit 1
+          fi
+
+          if ! [[ "${PKGREL}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR! pkgrel must be a positive integer (got '${PKGREL}')." >&2
+            exit 1
+          fi
+
+          PKGVER="${RELEASE_TAG#v}"
+          REPO="wimpysworld/ia-get"
+          RELEASE_BASE="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+          RAW_BASE="https://raw.githubusercontent.com/${REPO}/refs/tags/${RELEASE_TAG}"
+
+          AMD64_URL="${RELEASE_BASE}/ia-get-linux-amd64"
+          ARM64_URL="${RELEASE_BASE}/ia-get-linux-arm64"
+          CHECKSUMS_URL="${RELEASE_BASE}/ia-get_${PKGVER}_checksums.txt"
+          LICENSE_URL="${RAW_BASE}/LICENSE"
+          README_URL="${RAW_BASE}/README.md"
+
+          DL_DIR="${RUNNER_TEMP}/aur-downloads"
+          STAGING_DIR="${RUNNER_TEMP}/aur-staging"
+          rm -rf "${DL_DIR}" "${STAGING_DIR}"
+          mkdir -p "${DL_DIR}" "${STAGING_DIR}"
+
+          curl_opts=(--fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 5 --retry-delay 5 --retry-all-errors)
+          curl "${curl_opts[@]}" --output "${DL_DIR}/checksums.txt" "${CHECKSUMS_URL}"
+          curl "${curl_opts[@]}" --output "${DL_DIR}/ia-get-linux-amd64" "${AMD64_URL}"
+          curl "${curl_opts[@]}" --output "${DL_DIR}/ia-get-linux-arm64" "${ARM64_URL}"
+          curl "${curl_opts[@]}" --output "${DL_DIR}/LICENSE" "${LICENSE_URL}"
+          curl "${curl_opts[@]}" --output "${DL_DIR}/README.md" "${README_URL}"
+
+          AMD64_SHA256="$(awk '$2 == "ia-get-linux-amd64" { print $1; exit }' "${DL_DIR}/checksums.txt")"
+          ARM64_SHA256="$(awk '$2 == "ia-get-linux-arm64" { print $1; exit }' "${DL_DIR}/checksums.txt")"
+
+          if ! [[ "${AMD64_SHA256}" =~ ^[0-9a-f]{64}$ && "${ARM64_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR! Missing or invalid Linux binary checksums in ia-get_${PKGVER}_checksums.txt." >&2
+            exit 1
+          fi
+
+          printf '%s  %s\n%s  %s\n' \
+            "${AMD64_SHA256}" "ia-get-linux-amd64" \
+            "${ARM64_SHA256}" "ia-get-linux-arm64" > "${DL_DIR}/expected.sha256"
+          (cd "${DL_DIR}" && sha256sum --check expected.sha256)
+
+          if [[ ! -s "${DL_DIR}/LICENSE" || ! -s "${DL_DIR}/README.md" ]]; then
+            echo "ERROR! Downloaded LICENSE or README.md is empty." >&2
+            exit 1
+          fi
+
+          LICENSE_SHA256="$(sha256sum "${DL_DIR}/LICENSE" | awk '{print $1}')"
+          README_SHA256="$(sha256sum "${DL_DIR}/README.md" | awk '{print $1}')"
+
+          PKGDESC="File downloader for archive.org"
+
+          cat > "${STAGING_DIR}/PKGBUILD" <<EOF
+          # Maintainer: Martin Wimpress <code@wimpress.io>
+
+          pkgname=ia-get-bin
+          pkgver=${PKGVER}
+          pkgrel=${PKGREL}
+          pkgdesc='${PKGDESC}'
+          arch=('x86_64' 'aarch64')
+          url='https://ia-get.wimpys.world'
+          license=('MIT')
+          provides=('ia-get')
+          conflicts=('ia-get')
+          options=('!strip')
+          source=(
+            "LICENSE-\${pkgver}::${LICENSE_URL}"
+            "README-\${pkgver}.md::${README_URL}"
+          )
+          sha256sums=(
+            '${LICENSE_SHA256}'
+            '${README_SHA256}'
+          )
+          source_x86_64=("ia-get-\${pkgver}-x86_64::${AMD64_URL}")
+          sha256sums_x86_64=('${AMD64_SHA256}')
+          source_aarch64=("ia-get-\${pkgver}-aarch64::${ARM64_URL}")
+          sha256sums_aarch64=('${ARM64_SHA256}')
+
+          package() {
+            install -Dm755 "\${srcdir}/ia-get-\${pkgver}-\${CARCH}" "\${pkgdir}/usr/bin/ia-get"
+            install -Dm644 "\${srcdir}/README-\${pkgver}.md" "\${pkgdir}/usr/share/doc/\${pkgname}/README.md"
+            install -Dm644 "\${srcdir}/LICENSE-\${pkgver}" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
+          }
+          EOF
+
+          {
+            printf 'pkgbase = ia-get-bin\n'
+            printf '\tpkgdesc = %s\n' "${PKGDESC}"
+            printf '\tpkgver = %s\n' "${PKGVER}"
+            printf '\tpkgrel = %s\n' "${PKGREL}"
+            printf '\turl = https://ia-get.wimpys.world\n'
+            printf '\tarch = x86_64\n'
+            printf '\tarch = aarch64\n'
+            printf '\tlicense = MIT\n'
+            printf '\tprovides = ia-get\n'
+            printf '\tconflicts = ia-get\n'
+            printf '\toptions = !strip\n'
+            printf '\tsource = LICENSE-%s::%s\n' "${PKGVER}" "${LICENSE_URL}"
+            printf '\tsource = README-%s.md::%s\n' "${PKGVER}" "${README_URL}"
+            printf '\tsha256sums = %s\n' "${LICENSE_SHA256}"
+            printf '\tsha256sums = %s\n' "${README_SHA256}"
+            printf '\tsource_x86_64 = ia-get-%s-x86_64::%s\n' "${PKGVER}" "${AMD64_URL}"
+            printf '\tsha256sums_x86_64 = %s\n' "${AMD64_SHA256}"
+            printf '\tsource_aarch64 = ia-get-%s-aarch64::%s\n' "${PKGVER}" "${ARM64_URL}"
+            printf '\tsha256sums_aarch64 = %s\n' "${ARM64_SHA256}"
+            printf '\npkgname = ia-get-bin\n'
+          } > "${STAGING_DIR}/.SRCINFO"
+
+          {
+            printf 'pkgver=%s\n' "${PKGVER}"
+            printf 'pkgrel=%s\n' "${PKGREL}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Push PKGBUILD and .SRCINFO to AUR 🏔️
+        env:
+          AUR_KEY: ${{ secrets.AUR_KEY }}
+          PKGVER: ${{ steps.pkgbuild.outputs.pkgver }}
+          PKGREL: ${{ steps.pkgbuild.outputs.pkgrel }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AUR_KEY}" ]]; then
+            echo "ERROR! AUR_KEY secret is not set." >&2
+            exit 1
+          fi
+
+          AUR_KEY_FILE="${RUNNER_TEMP}/aur_key"
+          KNOWN_HOSTS_FILE="${RUNNER_TEMP}/known_hosts"
+          trap 'rm -f "${AUR_KEY_FILE}" "${KNOWN_HOSTS_FILE}"' EXIT
+
+          install -m 600 /dev/null "${AUR_KEY_FILE}"
+          printf '%s\n' "${AUR_KEY}" > "${AUR_KEY_FILE}"
+          chmod 600 "${AUR_KEY_FILE}"
+
+          # Official aur.archlinux.org ed25519 host key (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4).
+          printf '%s\n' \
+            'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' \
+            > "${KNOWN_HOSTS_FILE}"
+
+          GIT_SSH_COMMAND="ssh -i '${AUR_KEY_FILE}' -o IdentitiesOnly=yes"
+          GIT_SSH_COMMAND+=" -o UserKnownHostsFile='${KNOWN_HOSTS_FILE}'"
+          GIT_SSH_COMMAND+=" -o StrictHostKeyChecking=yes"
+          export GIT_SSH_COMMAND
+
+          AUR_DIR="${RUNNER_TEMP}/aur"
+          rm -rf "${AUR_DIR}"
+          git clone ssh://aur@aur.archlinux.org/ia-get-bin.git "${AUR_DIR}"
+          cd "${AUR_DIR}"
+          git checkout -B master
+          cp --remove-destination \
+            "${RUNNER_TEMP}/aur-staging/PKGBUILD" \
+            "${RUNNER_TEMP}/aur-staging/.SRCINFO" \
+            .
+          git config user.name "Martin Wimpress"
+          git config user.email "code@wimpress.io"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "No AUR package changes to publish."
+          else
+            git commit -m "Update to ${PKGVER}-${PKGREL}"
+            git push origin master
+          fi
