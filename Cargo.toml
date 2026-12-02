@@ -27,7 +27,7 @@ url = "2.5.4"
 clap = { version = "4.6.1", features = ["derive"] }
 ctrlc = "3.5.2"
 globset = "0.4"
-fs4 = "0.13"
+fs4 = "1.1"
 httpdate = "1"
 
 [target.'cfg(unix)'.dependencies]
